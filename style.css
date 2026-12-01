@@ -193,6 +193,32 @@ header::after {
     overflow: hidden;
 }
 
+#main.game-page:fullscreen,
+#main.game-page:-webkit-full-screen {
+    max-width: none;
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    box-sizing: border-box;
+    background: #000;
+    gap: 0;
+}
+
+#main.game-page:fullscreen .game-actions,
+#main.game-page:-webkit-full-screen .game-actions {
+    display: none;
+}
+
+#main.game-page:fullscreen #gameframe,
+#main.game-page:-webkit-full-screen #gameframe {
+    border-radius: 0;
+    box-shadow: none;
+    background: #000;
+}
+
 #gameframe {
     display: block;
     flex: 1 1 auto;
@@ -204,9 +230,16 @@ header::after {
     box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08), 0 10px 30px rgba(0, 0, 0, 0.3);
 }
 
-#newtab {
+.game-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
     flex: 0 0 auto;
     align-self: flex-start;
+}
+
+#fullscreen-btn,
+#newtab {
     padding: 8px 14px;
     border: 1px solid var(--glass-border);
     border-radius: 999px;
@@ -214,11 +247,13 @@ header::after {
     color: var(--text);
     font-size: 13px;
     font-weight: 600;
+    font-family: inherit;
     text-decoration: none;
     cursor: pointer;
     transition: background 0.2s, border-color 0.2s, transform 0.2s;
 }
 
+#fullscreen-btn:hover,
 #newtab:hover {
     background: rgba(122, 182, 255, 0.16);
     border-color: rgba(122, 182, 255, 0.5);

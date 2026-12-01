@@ -33,8 +33,12 @@
             </div>
         </header>
         <div id="main" class="game-page">
-            <iframe id="gameframe" title="Game" tabindex="0" allow="autoplay; fullscreen; gamepad; clipboard-read; clipboard-write"></iframe>
-            <a id="newtab" href="#" target="_blank" rel="noopener">Open in new tab</a>
+            <!-- Fullscreen is explicitly denied: games keep their code, but cannot use the Fullscreen API. -->
+            <iframe id="gameframe" title="Game" tabindex="0" allow="autoplay; fullscreen 'none'; gamepad; clipboard-read; clipboard-write"></iframe>
+            <div class="game-actions">
+                <button id="fullscreen-btn" type="button">Fullscreen</button>
+                <a id="newtab" href="#" target="_blank" rel="noopener">Open in new tab</a>
+            </div>
         </div>
     </body>
     <script src="pig.js"></script>
@@ -57,8 +61,88 @@
         var frame = document.getElementById("gameframe");
         var gamePath = "/games/" + encodeURIComponent(id) + "/";
         frame.src = gamePath;
-        frame.addEventListener("load", function () { frame.focus(); }, { once: true });
+
+        // The game reads document.hasFocus() and listens for keydown on its own
+        // window. A top-level page is focused automatically; an iframe isn't
+        // always, even after fullscreen. Focus both the frame element and its
+        // window, and do it again on the next tick in case the first call lands
+        // before the new document is ready.
+        function focusFrame() {
+            try { if (frame.contentWindow) frame.contentWindow.focus(); } catch (e) {}
+            try { frame.focus(); } catch (e) {}
+        }
+        frame.addEventListener("load", function () {
+            focusFrame();
+            setTimeout(focusFrame, 0);
+        });
+        frame.addEventListener("pointerdown", focusFrame);
+
+        // If focus is still in this page (for example while the iframe loads,
+        // or after the browser puts focus back on the address bar), pass keys
+        // through to the game. When the iframe itself has focus it receives the
+        // real events directly, so this listener won't run.
+        function forwardKey(e) {
+            if (document.activeElement === frame) return;
+            if (e.ctrlKey || e.metaKey || e.altKey) return;  // leave browser shortcuts alone
+            var t = e.target;
+            if (t && t !== document && t !== document.body && t !== document.documentElement) return;
+            var w;
+            try { w = frame.contentWindow; } catch (e) { return; }
+            if (!w) return;
+            e.preventDefault();  // don't also move focus/scroll this page
+            w.dispatchEvent(new KeyboardEvent(e.type, {
+                key: e.key, code: e.code, location: e.location, repeat: e.repeat,
+                ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey,
+                bubbles: true, cancelable: true, composed: true
+            }));
+        }
+        addEventListener("keydown", forwardKey);
+        addEventListener("keyup", forwardKey);
+
         document.getElementById("newtab").href = gamePath + "index.html";
+
+        var fullscreenBtn = document.getElementById("fullscreen-btn");
+        var main = document.getElementById("main");
+
+        function isFullscreen() {
+            return !!(document.fullscreenElement || document.webkitFullscreenElement);
+        }
+
+        function requestAppFullscreen() {
+            var el = main;
+            if (el.requestFullscreen) return el.requestFullscreen();
+            if (el.webkitRequestFullscreen) return el.webkitRequestFullscreen();
+            return Promise.reject();
+        }
+
+        function exitAppFullscreen() {
+            if (document.exitFullscreen) return document.exitFullscreen();
+            if (document.webkitExitFullscreen) return document.webkitExitFullscreen();
+            return Promise.reject();
+        }
+
+        function syncFullscreenButton() {
+            fullscreenBtn.textContent = isFullscreen() ? "Exit fullscreen" : "Fullscreen";
+        }
+
+        fullscreenBtn.addEventListener("click", function () {
+            if (isFullscreen()) {
+                Promise.resolve(exitAppFullscreen()).catch(function () {});
+            } else {
+                Promise.resolve(requestAppFullscreen()).catch(function () {});
+            }
+        });
+
+        document.addEventListener("fullscreenchange", function () {
+            syncFullscreenButton();
+            focusFrame();
+        });
+        document.addEventListener("webkitfullscreenchange", function () {
+            syncFullscreenButton();
+            focusFrame();
+        });
+
+        syncFullscreenButton();
     })();
     </script>
 </html>

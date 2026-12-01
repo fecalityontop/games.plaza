@@ -7,6 +7,29 @@ function isolation(extra, coep, cache) {
   return headers;
 }
 
+// GTA IV's page and engine use the absolute paths of the local test server
+// (/app0/... for the hub, /prompts/... for button prompts, /iso/... for the
+// disc). Keep all of them inside the game's folder instead of adding site-root
+// folders, and let the service worker's split-asset handling work as usual.
+const GTA4_MOUNT = "/games/gta/4/";
+const GTA4_PREFIXES = ["/app0/", "/prompts/", "/iso/"];
+
+function gta4Target(request, url) {
+  if (!GTA4_PREFIXES.some((prefix) => url.pathname.startsWith(prefix))) return null;
+  const target = new URL(GTA4_MOUNT + url.pathname.slice(1), url);
+  target.search = url.search; // keep the service worker's _v cache-buster
+  return new Request(target.href, {
+    method: request.method,
+    headers: request.headers,
+  });
+}
+
+function plainText(body, coep) {
+  return new Response(body, {
+    headers: isolation({ "Content-Type": "text/plain; charset=utf-8" }, coep),
+  });
+}
+
 // The site's service worker used to be registered by hand in each page that
 // needed it. Keep one copy here and inject it into every HTML document.
 const AUTO_SW_SCRIPT = `<script data-gp-sw-auto>
@@ -165,6 +188,19 @@ export default {
     // stricter policy even before the service worker takes control.
     const eagler = path === "/games/eagler/26.3" || path.startsWith("/games/eagler/26.3/");
     const coep = eagler ? "require-corp" : "credentialless";
+
+    const gta4 = gta4Target(request, url);
+    if (gta4) return asset(request, env, gta4, coep, noCache);
+
+    // The hub asks these of the local test server. There is no host disk here,
+    // so report an empty install folder instead of failing the sync.
+    if (path === "/host/info") return plainText("install\t(games/gta/4/install)\n", coep);
+    if (path === "/host/free") return plainText("0\n", coep);
+    if (path === "/host/list/install") return plainText("", coep);
+    // Captures are diagnostics; accept them so the page doesn't log errors.
+    if (path.startsWith("/upload/") && request.method === "POST") {
+      return new Response(null, { status: 204, headers: isolation(null, coep) });
+    }
 
     // Clean URL for the settings window.
     if (path === "/settings" || path === "/settings/") {

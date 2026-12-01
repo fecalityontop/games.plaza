@@ -22,7 +22,7 @@ const NO_CACHE_BUST = new Set([
 // (browser HTTP cache + any Cache API entries) are abandoned and refetched.
 const CACHE_BUCKET_MS = 60 * 60 * 1000;
 // Bump when deployed files change so clients refetch even in the same hour bucket.
-const CACHE_EPOCH = "20261125f";
+const CACHE_EPOCH = "20261128b";
 function cacheBucket() { return Math.floor(Date.now() / CACHE_BUCKET_MS); }
 function cacheVersion() { return CACHE_EPOCH + "-" + cacheBucket(); }
 
@@ -34,6 +34,15 @@ const vcskyManifests = new Map();
 const VCSKY_PART_CACHE_LIMIT = 4;
 const vcskyPartBuffers = new Map();
 const vcskyPartPending = new Map();
+
+// Split assets (gta4.wasm, the GTA IV disc) are also addressed by manifest.
+// Unlike the generic .partNNN fallback above, this handler honours Range: the
+// ISO is read in 1 MiB blocks, so streaming the whole 7.5 GB for every block
+// would be unusable. Parts are cached briefly because reads are sequential.
+const splitManifests = new Map();
+const SPLIT_PART_CACHE_LIMIT = 4;
+const splitPartBuffers = new Map();
+const splitPartPending = new Map();
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
@@ -67,8 +76,19 @@ self.addEventListener("fetch", (event) => {
   // Request constructor rejects "navigate" in RequestInit, so copy only
   // the safe, transferable fields and let the mode default.
   const bustedReq = new Request(busted.href, copyInit(req));
+  if (isSplitCandidate(url)) {
+    event.respondWith(handleSplit(bustedReq, busted));
+    return;
+  }
   event.respondWith(handle(bustedReq, busted));
 });
+
+function isSplitCandidate(url) {
+  const p = url.pathname;
+  return p === "/games/gta/4/gta4.wasm" ||
+         p.startsWith("/iso/") ||
+         p.startsWith("/games/gta/4/iso/");
+}
 
 function copyInit(req) {
   const init = {};
@@ -198,6 +218,131 @@ function streamParts(urls) {
       return reader ? reader.cancel() : undefined;
     },
   });
+}
+
+// ---------- GTA IV: manifest-addressed split assets with real Range support ----------
+
+function splitPartUrl(url, index) {
+  const u = new URL(`${url.pathname}.part${String(index + 1).padStart(3, "0")}`, url.origin);
+  u.search = url.search; // keep _v and let the worker remap /iso/ paths
+  return u;
+}
+
+async function splitManifest(url) {
+  const key = url.pathname;
+  if (splitManifests.has(key)) return splitManifests.get(key);
+  try {
+    const u = new URL(url.pathname + ".manifest.json", url.origin);
+    u.search = url.search;
+    const res = await fetch(u);
+    if (!res.ok) return null;
+    const manifest = await res.json();
+    if (!manifest || !manifest.partCount || !manifest.chunkSize ||
+        !Array.isArray(manifest.sizes) || manifest.sizes.length !== manifest.partCount) return null;
+    splitManifests.set(key, manifest);
+    return manifest;
+  } catch { return null; }
+}
+
+// One part at a time, shared between concurrent block requests and kept in a
+// small LRU. Sequential ISO reads usually stay inside one or two parts.
+function splitPart(url, index) {
+  const key = `${url.pathname}:${index}`;
+  const hit = splitPartBuffers.get(key);
+  if (hit) {
+    splitPartBuffers.delete(key);
+    splitPartBuffers.set(key, hit); // refresh LRU order
+    return Promise.resolve(hit);
+  }
+  const pending = splitPartPending.get(key);
+  if (pending) return pending;
+
+  const promise = (async () => {
+    const res = await fetch(splitPartUrl(url, index));
+    if (!res.ok) throw new Error(`Split part ${index + 1} failed: ${res.status}`);
+    const buf = await res.arrayBuffer();
+    splitPartBuffers.set(key, buf);
+    while (splitPartBuffers.size > SPLIT_PART_CACHE_LIMIT) {
+      splitPartBuffers.delete(splitPartBuffers.keys().next().value);
+    }
+    return buf;
+  })();
+
+  splitPartPending.set(key, promise);
+  const done = () => {
+    if (splitPartPending.get(key) === promise) splitPartPending.delete(key);
+  };
+  promise.then(done, done);
+  return promise;
+}
+
+// Prefix offsets from the manifest's sizes, so a shorter final part is fine.
+function splitBounds(manifest, start, end) {
+  const offsets = [0];
+  for (const n of manifest.sizes) offsets.push(offsets[offsets.length - 1] + n);
+  let first = 0;
+  while (first + 1 < offsets.length && offsets[first + 1] <= start) first++;
+  // A part intersects [start, end] when its next part starts after `start`
+  // (guaranteed by `first`) and its own start is not past `end`.
+  let last = first;
+  while (last + 1 < offsets.length && offsets[last + 1] <= end) last++;
+  return { offsets, first, last };
+}
+
+async function handleSplit(req, url) {
+  const manifest = await splitManifest(url);
+  if (!manifest) return handle(req, url);
+  const total = manifest.total || manifest.sizes.reduce((a, b) => a + b, 0);
+  const headers = new Headers({
+    "Content-Type": "application/octet-stream",
+    "Accept-Ranges": "bytes",
+    "Cache-Control": "no-cache",
+  });
+  // An open-ended range is legal but would otherwise ask for the rest of a
+  // 7.5 GB disc in one response. The engine never does this, but cap it just
+  // in case: 4 MiB matches its largest read run.
+  const range = parseRange(req.headers.get("Range"), total, 4 * 1024 * 1024);
+  if (range === null) {
+    headers.set("Content-Range", `bytes */${total}`);
+    return withCOI(new Response(null, { status: 416, headers }), url);
+  }
+
+  // The engine's first request for gta4.wasm has no Range: stream the parts
+  // instead of buffering the whole engine in the service worker.
+  if (range === "full") {
+    headers.set("Content-Length", String(total));
+    if (req.method === "HEAD") return withCOI(new Response(null, { headers }), url);
+    // Only the engine (63 MB) is ever fetched without a Range. Refuse to
+    // stream a multi-gigabyte disc if something asks for it whole.
+    if (total > 100 * 1024 * 1024) {
+      headers.delete("Content-Length");
+      headers.set("Content-Range", `bytes */${total}`);
+      return withCOI(new Response(null, { status: 416, headers }), url);
+    }
+    const urls = manifest.sizes.map((_, i) => splitPartUrl(url, i).href);
+    return withCOI(new Response(streamParts(urls), { headers }), url);
+  }
+
+  const length = range.end - range.start + 1;
+  headers.set("Content-Length", String(length));
+  headers.set("Content-Range", `bytes ${range.start}-${range.end}/${total}`);
+  if (req.method === "HEAD") {
+    return withCOI(new Response(null, { status: 206, headers }), url);
+  }
+
+  const { offsets, first, last } = splitBounds(manifest, range.start, range.end);
+  const buffers = await Promise.all(
+    Array.from({ length: last - first + 1 }, (_, n) => splitPart(url, first + n))
+  );
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (let i = first; i <= last; i++) {
+    const part = new Uint8Array(buffers[i - first]);
+    const from = Math.max(range.start, offsets[i]) - offsets[i];
+    const to = Math.min(range.end + 1, offsets[i + 1]) - offsets[i];
+    if (to > from) { out.set(part.subarray(from, to), at); at += to - from; }
+  }
+  return withCOI(new Response(out, { status: 206, headers }), url);
 }
 
 async function handle(req, url) {
@@ -377,14 +522,16 @@ async function vcskyManifest() {
   } catch { return null; }
 }
 
-function parseRange(header, total) {
+function parseRange(header, total, maxSpan = Infinity) {
   const m = /^bytes=(\d*)-(\d*)$/.exec((header || "").trim());
   if (!m || (!m[1] && !m[2])) return "full";
   let start;
   let end;
   if (m[1]) {
     start = Number(m[1]);
-    end = m[2] ? Number(m[2]) : total - 1;
+    // `bytes=N-` means "to the end"; split assets cap it so one response
+    // cannot balloon to the size of the whole disc.
+    end = m[2] ? Number(m[2]) : Math.min(total - 1, start + maxSpan - 1);
   } else {
     start = Math.max(0, total - Number(m[2]));
     end = total - 1;

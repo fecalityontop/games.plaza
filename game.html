@@ -49,7 +49,7 @@
         var valid = false;
         if (id) {
             try {
-                var games = await (await fetch("/games.json")).json();
+                var games = await (await fetch("/games/manifest.json")).json();
                 valid = games.some(function (game) { return game.idname === id; });
             } catch (e) {}
             if (!valid) valid = /^[a-zA-Z0-9_-]+$/.test(id);

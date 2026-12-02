@@ -3,3 +3,6 @@
 *.log
 .vscode/
 .wrangler/
+.DS_Store
+Thumbs.db
+games/games.7z

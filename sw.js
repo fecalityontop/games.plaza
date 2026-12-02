@@ -4,52 +4,44 @@ const ENCODING = "auto";
 // maps each original URL to a byte range in one of the split pack parts.
 const VCSKY_MOUNT = "/games/gta/vc/vcsky";
 const VCSKY_PACK_BASE = VCSKY_MOUNT + "/packs/";
-// Never append `_v` to these navigation URLs. Cloudflare redirects the
-// explicit index.html paths to their clean equivalents, so cover both forms.
-const NO_CACHE_BUST = new Set([
-  "/",
-  "/index.html",
-  "/game", // Cloudflare redirects /game.html here, preserving the query
-  "/game/",
-  "/game.html",
-  "/game/index.html",
-  "/settings",
-  "/settings/",
-  "/settings.html",
-  "/settings/index.html",
-]);
-// Cache-busting bucket: rotate every hour so stale cached responses
-// (browser HTTP cache + any Cache API entries) are abandoned and refetched.
-const CACHE_BUCKET_MS = 60 * 60 * 1000;
-// Bump when deployed files change so clients refetch even in the same hour bucket.
-const CACHE_EPOCH = "20261128b";
-function cacheBucket() { return Math.floor(Date.now() / CACHE_BUCKET_MS); }
-function cacheVersion() { return CACHE_EPOCH + "-" + cacheBucket(); }
+// Freshness is automatic, not deployment-keyed: the deployed assets are served
+// with `Cache-Control: public, max-age=0, must-revalidate` and a content ETag,
+// so every request revalidates. An unchanged file costs a 304; a changed file
+// comes back new. There is nothing to version or bump per deploy.
 
 const vcskyManifests = new Map();
 
-// Pack parts are ~22 MiB each. Keep a small LRU so touching many assets in
-// the same part doesn't re-download it for every single file, and dedupe
-// concurrent requests for a part that isn't cached yet.
-const VCSKY_PART_CACHE_LIMIT = 4;
+// Pack parts are ~22 MiB each. Keep a tiny in-memory LRU for the part the
+// game is streaming right now, dedupe concurrent fetches, and persist parts
+// in the Cache API so a service worker restart (very common on low-memory
+// machines, which otherwise re-download the same 22 MiB mid-game) doesn't
+// throw them away. The persistent cache is keyed by the manifest's own content
+// ETag, so a regenerated pack invalidates it automatically.
+const VCSKY_PART_MEMORY_LIMIT = 2;
+const VCSKY_PART_DISK_LIMIT = 10;
+const VCSKY_PART_CACHE = "vcsky-parts";
+const VCSKY_CACHE_VERSION_KEY = VCSKY_PACK_BASE + "en/.version";
 const vcskyPartBuffers = new Map();
 const vcskyPartPending = new Map();
-
-// Split assets (gta4.wasm, the GTA IV disc) are also addressed by manifest.
-// Unlike the generic .partNNN fallback above, this handler honours Range: the
-// ISO is read in 1 MiB blocks, so streaming the whole 7.5 GB for every block
-// would be unusable. Parts are cached briefly because reads are sequential.
-const splitManifests = new Map();
-const SPLIT_PART_CACHE_LIMIT = 4;
-const splitPartBuffers = new Map();
-const splitPartPending = new Map();
+const vcskyCachedParts = new Set();
+let vcskyCacheIndex = null;
+let vcskyCacheChain = Promise.resolve();
+let vcskyPackVersion = null;
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (e) => e.waitUntil((async () => {
-  // Drop any previously stored caches so old versions can't linger.
+  // Drop stored caches from older builds, but never the heavyweight data the
+  // game has already paid to download:
+  // - the persisted vcsky pack parts (otherwise every future request is
+  //   another 22 MiB; they self-invalidate from the manifest's ETag), and
+  // - the VC shell's own bundle cache, named after the hostname, which holds
+  //   the ~140 MiB engine data file. That file's name carries its engine
+  //   generation (vc-sky-en-v6), so a new build uses a new key on its own;
+  //   wiping the cache would only force another startup download.
   try {
+    const keep = new Set([VCSKY_PART_CACHE, self.location.hostname]);
     const keys = await caches.keys();
-    await Promise.all(keys.map((k) => caches.delete(k)));
+    await Promise.all(keys.map((k) => keep.has(k) ? Promise.resolve(false) : caches.delete(k)));
   } catch (e) {}
   await self.clients.claim();
 })()));
@@ -60,48 +52,15 @@ self.addEventListener("fetch", (event) => {
   if (url.origin !== self.location.origin) return;
   if (req.method !== "GET" && req.method !== "HEAD") return;
   if (url.pathname.includes(".part")) return; // part files are fetched by the handlers
-  if (NO_CACHE_BUST.has(url.pathname)) {
-    event.respondWith(handle(req, url));
-    return;
-  }
   if (isVcskyFetched(url)) {
     event.respondWith(handleVcsky(req, url));
     return;
   }
-  // Bust the browser HTTP cache by versioning the URL with the current hour bucket.
-  // New bucket => new URL => cache miss => fresh fetch, while old entries go stale.
-  const busted = new URL(url.href);
-  busted.searchParams.set("_v", cacheVersion());
-  // `req` may be a navigation request, whose `mode` is "navigate". The
-  // Request constructor rejects "navigate" in RequestInit, so copy only
-  // the safe, transferable fields and let the mode default.
-  const bustedReq = new Request(busted.href, copyInit(req));
-  if (isSplitCandidate(url)) {
-    event.respondWith(handleSplit(bustedReq, busted));
-    return;
-  }
-  event.respondWith(handle(bustedReq, busted));
+  // Let the browser HTTP cache revalidate normally (the server sends
+  // `must-revalidate` + ETag), so unchanged files stay cheap and changed
+  // files show up without any version/token.
+  event.respondWith(handle(req, url));
 });
-
-function isSplitCandidate(url) {
-  const p = url.pathname;
-  return p === "/games/gta/4/gta4.wasm" ||
-         p.startsWith("/iso/") ||
-         p.startsWith("/games/gta/4/iso/");
-}
-
-function copyInit(req) {
-  const init = {};
-  for (const k of ['method', 'headers', 'credentials', 'cache', 'redirect',
-                   'referrer', 'referrerPolicy', 'integrity', 'keepalive', 'signal']) {
-    if (req[k] !== undefined) init[k] = req[k];
-  }
-  // `only-if-cached` is only valid with mode "same-origin", and RequestInit
-  // cannot copy a navigation request's mode. Versioned navigations would
-  // always miss that cache mode anyway, so drop it to avoid a constructor error.
-  if (init.cache === "only-if-cached") delete init.cache;
-  return init;
-}
 
 function isVcskyFetched(url) {
   const p = url.pathname;
@@ -180,7 +139,7 @@ async function findParts(url) {
   // No part-count cap: keep probing until a part is missing. The HTML check
   // stops a SPA fallback from turning this into an endless loop.
   while (true) {
-    const partUrl = `${url.origin}${url.pathname}.part${String(i).padStart(3, "0")}?_v=${cacheVersion()}`;
+    const partUrl = `${url.origin}${url.pathname}.part${String(i).padStart(3, "0")}`;
     const head = await fetch(partUrl, { method: "HEAD" });
     if (!head.ok) break;
     if ((head.headers.get("content-type") || "").includes("text/html")) break;
@@ -218,131 +177,6 @@ function streamParts(urls) {
       return reader ? reader.cancel() : undefined;
     },
   });
-}
-
-// ---------- GTA IV: manifest-addressed split assets with real Range support ----------
-
-function splitPartUrl(url, index) {
-  const u = new URL(`${url.pathname}.part${String(index + 1).padStart(3, "0")}`, url.origin);
-  u.search = url.search; // keep _v and let the worker remap /iso/ paths
-  return u;
-}
-
-async function splitManifest(url) {
-  const key = url.pathname;
-  if (splitManifests.has(key)) return splitManifests.get(key);
-  try {
-    const u = new URL(url.pathname + ".manifest.json", url.origin);
-    u.search = url.search;
-    const res = await fetch(u);
-    if (!res.ok) return null;
-    const manifest = await res.json();
-    if (!manifest || !manifest.partCount || !manifest.chunkSize ||
-        !Array.isArray(manifest.sizes) || manifest.sizes.length !== manifest.partCount) return null;
-    splitManifests.set(key, manifest);
-    return manifest;
-  } catch { return null; }
-}
-
-// One part at a time, shared between concurrent block requests and kept in a
-// small LRU. Sequential ISO reads usually stay inside one or two parts.
-function splitPart(url, index) {
-  const key = `${url.pathname}:${index}`;
-  const hit = splitPartBuffers.get(key);
-  if (hit) {
-    splitPartBuffers.delete(key);
-    splitPartBuffers.set(key, hit); // refresh LRU order
-    return Promise.resolve(hit);
-  }
-  const pending = splitPartPending.get(key);
-  if (pending) return pending;
-
-  const promise = (async () => {
-    const res = await fetch(splitPartUrl(url, index));
-    if (!res.ok) throw new Error(`Split part ${index + 1} failed: ${res.status}`);
-    const buf = await res.arrayBuffer();
-    splitPartBuffers.set(key, buf);
-    while (splitPartBuffers.size > SPLIT_PART_CACHE_LIMIT) {
-      splitPartBuffers.delete(splitPartBuffers.keys().next().value);
-    }
-    return buf;
-  })();
-
-  splitPartPending.set(key, promise);
-  const done = () => {
-    if (splitPartPending.get(key) === promise) splitPartPending.delete(key);
-  };
-  promise.then(done, done);
-  return promise;
-}
-
-// Prefix offsets from the manifest's sizes, so a shorter final part is fine.
-function splitBounds(manifest, start, end) {
-  const offsets = [0];
-  for (const n of manifest.sizes) offsets.push(offsets[offsets.length - 1] + n);
-  let first = 0;
-  while (first + 1 < offsets.length && offsets[first + 1] <= start) first++;
-  // A part intersects [start, end] when its next part starts after `start`
-  // (guaranteed by `first`) and its own start is not past `end`.
-  let last = first;
-  while (last + 1 < offsets.length && offsets[last + 1] <= end) last++;
-  return { offsets, first, last };
-}
-
-async function handleSplit(req, url) {
-  const manifest = await splitManifest(url);
-  if (!manifest) return handle(req, url);
-  const total = manifest.total || manifest.sizes.reduce((a, b) => a + b, 0);
-  const headers = new Headers({
-    "Content-Type": "application/octet-stream",
-    "Accept-Ranges": "bytes",
-    "Cache-Control": "no-cache",
-  });
-  // An open-ended range is legal but would otherwise ask for the rest of a
-  // 7.5 GB disc in one response. The engine never does this, but cap it just
-  // in case: 4 MiB matches its largest read run.
-  const range = parseRange(req.headers.get("Range"), total, 4 * 1024 * 1024);
-  if (range === null) {
-    headers.set("Content-Range", `bytes */${total}`);
-    return withCOI(new Response(null, { status: 416, headers }), url);
-  }
-
-  // The engine's first request for gta4.wasm has no Range: stream the parts
-  // instead of buffering the whole engine in the service worker.
-  if (range === "full") {
-    headers.set("Content-Length", String(total));
-    if (req.method === "HEAD") return withCOI(new Response(null, { headers }), url);
-    // Only the engine (63 MB) is ever fetched without a Range. Refuse to
-    // stream a multi-gigabyte disc if something asks for it whole.
-    if (total > 100 * 1024 * 1024) {
-      headers.delete("Content-Length");
-      headers.set("Content-Range", `bytes */${total}`);
-      return withCOI(new Response(null, { status: 416, headers }), url);
-    }
-    const urls = manifest.sizes.map((_, i) => splitPartUrl(url, i).href);
-    return withCOI(new Response(streamParts(urls), { headers }), url);
-  }
-
-  const length = range.end - range.start + 1;
-  headers.set("Content-Length", String(length));
-  headers.set("Content-Range", `bytes ${range.start}-${range.end}/${total}`);
-  if (req.method === "HEAD") {
-    return withCOI(new Response(null, { status: 206, headers }), url);
-  }
-
-  const { offsets, first, last } = splitBounds(manifest, range.start, range.end);
-  const buffers = await Promise.all(
-    Array.from({ length: last - first + 1 }, (_, n) => splitPart(url, first + n))
-  );
-  const out = new Uint8Array(length);
-  let at = 0;
-  for (let i = first; i <= last; i++) {
-    const part = new Uint8Array(buffers[i - first]);
-    const from = Math.max(range.start, offsets[i]) - offsets[i];
-    const to = Math.min(range.end + 1, offsets[i + 1]) - offsets[i];
-    if (to > from) { out.set(part.subarray(from, to), at); at += to - from; }
-  }
-  return withCOI(new Response(out, { status: 206, headers }), url);
 }
 
 async function handle(req, url) {
@@ -385,10 +219,134 @@ function vcskyPartUrl(index) {
   return new URL(`${VCSKY_PACK_BASE}en/part${String(index + 1).padStart(3, "0")}.bin`, self.location.href).href;
 }
 
-// Fetch a pack part once per SW lifetime (with a bounded LRU), and share the
-// same in-flight promise when many assets in one part are requested at once.
-// No `no-store`: static assets support ETags, so later SW restarts can
-// revalidate instead of pulling 22 MiB again.
+// Stable part URL. The `pack` query is the manifest's content ETag, so a
+// regenerated pack addresses fresh entries automatically; no manual version.
+function vcskyPartRequest(index) {
+  const u = new URL(vcskyPartUrl(index));
+  if (vcskyPackVersion) u.searchParams.set("pack", vcskyPackVersion);
+  return u.href;
+}
+
+async function vcskyManifestVersion(res, text) {
+  const etag = res.headers.get("etag");
+  if (etag) return etag;
+  const modified = res.headers.get("last-modified");
+  if (modified) return modified;
+  try {
+    const digest = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return String(text.length);
+  }
+}
+
+// Drop persisted parts when the deployed pack changed. The manifest ETag
+// changes whenever the pack is regenerated, so this needs no manual bump.
+async function vcskyResetForVersion(version) {
+  await vcskyWithCache(async () => {
+    const cache = await caches.open(VCSKY_PART_CACHE);
+    const stored = await cache.match(VCSKY_CACHE_VERSION_KEY);
+    if (stored && (await stored.text()) === version) return;
+    const keys = await cache.keys();
+    await Promise.all(keys.map((r) => cache.delete(r)));
+    await cache.put(VCSKY_CACHE_VERSION_KEY,
+      new Response(version, { headers: { "Content-Type": "text/plain" } }));
+    vcskyCacheIndex = [];
+    vcskyCachedParts.clear();
+    vcskyPartBuffers.clear();
+  }).catch(() => {});
+}
+
+// The Cache API doesn't order entries, so remember insertion order for a
+// bounded LRU. Small JSON object at a fixed key in the same cache.
+function vcskyWithCache(fn) {
+  const run = vcskyCacheChain.then(fn, fn);
+  vcskyCacheChain = run.then(() => {}, () => {});
+  return run;
+}
+
+async function vcskyReadIndex(cache) {
+  if (vcskyCacheIndex) return vcskyCacheIndex;
+  try {
+    const res = await cache.match(VCSKY_PACK_BASE + "en/.index.json");
+    if (res) {
+      const parsed = await res.json();
+      if (Array.isArray(parsed)) vcskyCacheIndex = parsed;
+    }
+  } catch {}
+  if (!vcskyCacheIndex) vcskyCacheIndex = [];
+  // A restarted service worker has an empty set; trust what the index says is
+  // on disk so persisted parts are used on the very first request.
+  for (const i of vcskyCacheIndex) vcskyCachedParts.add(i);
+  return vcskyCacheIndex;
+}
+
+async function vcskyWriteIndex(cache, order) {
+  vcskyCacheIndex = order;
+  try {
+    await cache.put(VCSKY_PACK_BASE + "en/.index.json",
+      new Response(JSON.stringify(order), { headers: { "Content-Type": "application/json" } }));
+  } catch {}
+}
+
+// Move a part to the most-recently-used end of the on-disk order. Serialized
+// with stores so it can't race them; failures only cost an eviction.
+function vcskyTouchPart(index) {
+  return vcskyWithCache(async () => {
+    const cache = await caches.open(VCSKY_PART_CACHE);
+    const order = await vcskyReadIndex(cache);
+    const i = order.indexOf(index);
+    if (i === -1) return;
+    order.splice(i, 1);
+    order.push(index);
+    await vcskyWriteIndex(cache, order);
+  }).catch(() => {});
+}
+
+// Serialized so concurrent part loads can't corrupt the order list.
+function vcskyCachePart(index, cached) {
+  // Store a clone so the caller keeps its own response body (cache.put()
+  // consumes whatever body it is given).
+  return vcskyWithCache(async () => {
+    const cache = await caches.open(VCSKY_PART_CACHE);
+    await cache.put(vcskyPartRequest(index), cached);
+    const order = await vcskyReadIndex(cache);
+    const i = order.indexOf(index);
+    if (i !== -1) order.splice(i, 1);
+    order.push(index);
+    const evicted = order.splice(0, Math.max(0, order.length - VCSKY_PART_DISK_LIMIT));
+    for (const old of evicted) {
+      if (old === index) continue;
+      vcskyCachedParts.delete(old);
+      try { await cache.delete(vcskyPartRequest(old)); } catch {}
+    }
+    await vcskyWriteIndex(cache, order);
+  }).then(() => { vcskyCachedParts.add(index); })
+    .catch(() => {}); // quota exceeded / private mode: memory copy still works
+}
+
+async function vcskyFromCache(index) {
+  try {
+    const cache = await caches.open(VCSKY_PART_CACHE);
+    if (!vcskyCacheIndex) await vcskyReadIndex(cache);
+    if (!vcskyCachedParts.has(index)) return null;
+    const res = await cache.match(vcskyPartRequest(index));
+    if (!res) {
+      vcskyCachedParts.delete(index);
+      return null;
+    }
+    const buf = await res.arrayBuffer();
+    vcskyTouchPart(index); // don't await: never delay the game on bookkeeping
+    return buf;
+  } catch {
+    vcskyCachedParts.delete(index);
+    return null;
+  }
+}
+
+// Fetch a pack part, preferring the in-memory copy, then the persistent one,
+// and only then the network. Concurrent requests for the same part share one
+// in-flight promise.
 function vcskyPart(index) {
   const hit = vcskyPartBuffers.get(index);
   if (hit) {
@@ -401,13 +359,18 @@ function vcskyPart(index) {
   if (pending) return pending;
 
   const promise = (async () => {
-    const u = new URL(vcskyPartUrl(index));
-    u.searchParams.set("_v", cacheVersion());
-    const res = await fetch(u);
-    if (!res.ok) throw new Error(`Pack part ${index + 1} failed: ${res.status}`);
-    const buf = await res.arrayBuffer();
+    let buf = await vcskyFromCache(index);
+    if (!buf) {
+      const res = await fetch(vcskyPartRequest(index));
+      if (!res.ok) throw new Error(`Pack part ${index + 1} failed: ${res.status}`);
+      // Persist from a clone while this request reads the original, so the
+      // disk copy never delays the game.
+      const copy = res.clone();
+      buf = await res.arrayBuffer();
+      vcskyCachePart(index, copy);
+    }
     vcskyPartBuffers.set(index, buf);
-    while (vcskyPartBuffers.size > VCSKY_PART_CACHE_LIMIT) {
+    while (vcskyPartBuffers.size > VCSKY_PART_MEMORY_LIMIT) {
       vcskyPartBuffers.delete(vcskyPartBuffers.keys().next().value);
     }
     return buf;
@@ -513,10 +476,17 @@ async function vcskyManifest() {
   if (vcskyManifests.has(p)) return vcskyManifests.get(p);
   try {
     const u = new URL(p, self.location.href);
-    u.searchParams.set("_v", cacheVersion());
-    const res = await fetch(u);
+    // `no-cache` forces revalidation, so the manifest and the pack version
+    // derived from it are current even when the browser has a copy.
+    const res = await fetch(u, { cache: "no-cache" });
     if (!res.ok) return null;
-    const manifest = await res.json();
+    const text = await res.text();
+    const manifest = JSON.parse(text);
+    const version = await vcskyManifestVersion(res, text);
+    if (version !== vcskyPackVersion) {
+      vcskyPackVersion = version;
+      await vcskyResetForVersion(version);
+    }
     vcskyManifests.set(p, manifest);
     return manifest;
   } catch { return null; }

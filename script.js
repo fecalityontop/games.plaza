@@ -5,7 +5,7 @@ let theoArmed = true;
 window.gameOpen = false;
 
 async function loadGames() {
-    let response = await fetch('games.json');
+    let response = await fetch('games/manifest.json');
     games = await response.json();
     renderGrid();
 }
@@ -46,7 +46,7 @@ function renderGrid() {
         thumbdiv.className = "game-thumb";
         let thumbimg = document.createElement("div");
         thumbdiv.appendChild(thumbimg);
-        thumbimg.style.backgroundImage = `url(media/games/${gameData.idname}.png)`
+        thumbimg.style.backgroundImage = `url(games/${gameData.idname}/game-icon.png)`
         thumbimg.className = "game-img";
         let gamename = document.createElement("span");
         game.appendChild(gamename);

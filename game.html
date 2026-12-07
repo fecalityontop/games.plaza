@@ -52,14 +52,14 @@
                 var games = await (await fetch("/games/manifest.json")).json();
                 valid = games.some(function (game) { return game.idname === id; });
             } catch (e) {}
-            if (!valid) valid = /^[a-zA-Z0-9_-]+$/.test(id);
+            if (!valid) valid = /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(id);
         }
         if (!valid) {
             window.location.replace("/");
             return;
         }
         var frame = document.getElementById("gameframe");
-        var gamePath = "/games/" + encodeURIComponent(id) + "/";
+        var gamePath = "/games/" + id.split("/").map(encodeURIComponent).join("/") + "/";
         frame.src = gamePath;
 
         // The game reads document.hasFocus() and listens for keydown on its own

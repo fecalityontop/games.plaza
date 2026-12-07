@@ -21,14 +21,29 @@
             </div>
         </header>
         <div class="window" id="settingswin">
-            <div class="setting">
-                <label for="set-cloak">Tab Cloak</label>
-                <select id="set-cloak" aria-label="Tab cloak">
-                    <option value="none">None</option>
-                    <option value="google">Google</option>
-                    <option value="focus">Focus Portal</option>
-                </select>
+            <div class="settings-list">
+                <div class="setting">
+                    <label for="set-cloak">Tab Cloak</label>
+                    <select id="set-cloak" aria-label="Tab cloak">
+                        <option value="none">None</option>
+                        <option value="google">Google</option>
+                        <option value="focus">Focus Portal</option>
+                    </select>
+                </div>
+                <div class="setting">
+                    <span id="clear-cache-label">Cached files</span>
+                    <button class="settings-btn" id="clear-cache" type="button" aria-describedby="clear-cache-label">Clear Cache</button>
+                </div>
+                <div class="setting">
+                    <span id="clear-storage-label">Saved settings</span>
+                    <button class="settings-btn" id="clear-storage" type="button" aria-describedby="clear-storage-label">Clear Local Storage</button>
+                </div>
+                <div class="setting">
+                    <span id="unregister-sw-label">Service worker</span>
+                    <button class="settings-btn" id="unregister-sw" type="button" aria-describedby="unregister-sw-label">Unregister SW</button>
+                </div>
             </div>
+            <p id="settings-status" role="status" aria-live="polite"></p>
         </div>
     </body>
     <script src="/settings.js"></script>

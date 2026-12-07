@@ -131,25 +131,178 @@ function build(url, body, length, enc) {
   return new Response(decode(body, enc), { status: 200, headers: h });
 }
 
+// Split assets (files cut into .partNNN siblings because the host limits a
+// single file to 25 MiB) are looked up once and remembered briefly. The bytes
+// of one part are kept in memory so a disc reader asking for many small byte
+// ranges does not refetch a 26 MB part for every read.
+const splitParts = new Map(); // key -> { at, found: { urls, sizes, offsets, total } | null }
+const splitPartBuffers = new Map();
+const SPLIT_CACHE_MS = 5 * 60 * 1000;
+const SPLIT_PART_MEMORY_LIMIT = 4;
+const SPLIT_PROBE_BATCH = 12;
+
+function isHtml(response) {
+  return (response.headers.get("content-type") || "").includes("text/html");
+}
+
+async function probePart(url, i) {
+  const partUrl = `${url.origin}${url.pathname}.part${String(i).padStart(3, "0")}`;
+  try {
+    const head = await fetch(partUrl, { method: "HEAD" });
+    if (!head.ok) return null;
+    // A SPA fallback can answer 200 with the index page for any path.
+    if (isHtml(head)) return null;
+    return { url: partUrl, len: Number(head.headers.get("content-length")) || 0 };
+  } catch {
+    return null;
+  }
+}
+
+// Split files may ship a `<file>.parts.json` sidecar listing each part's byte
+// length. It makes the first range request instant (no 174 HEAD probes) and
+// works on hosts that omit Content-Length from part responses.
+async function readPartManifest(url) {
+  try {
+    const response = await fetch(`${url.origin}${url.pathname}.parts.json`, { cache: "no-store" });
+    if (!response.ok || isHtml(response)) return null;
+    const data = await response.json();
+    const sizes = Array.isArray(data) ? data : data && data.parts;
+    if (!Array.isArray(sizes) || !sizes.length || sizes.length > 100000) return null;
+    const urls = [];
+    const offsets = [];
+    let total = 0;
+    for (let i = 0; i < sizes.length; i++) {
+      const size = Number(sizes[i]);
+      if (!Number.isSafeInteger(size) || size <= 0) return null;
+      urls.push(`${url.origin}${url.pathname}.part${String(i + 1).padStart(3, "0")}`);
+      offsets.push(total);
+      total += size;
+    }
+    return { urls, sizes: sizes.map(Number), offsets, total };
+  } catch {
+    return null;
+  }
+}
+
+async function readPartList(url) {
+  const first = await probePart(url, 1);
+  if (!first) return null;
+  const parts = [first];
+  let next = 2;
+  let done = false;
+  // Probe several siblings at once: a large disc can be 150+ parts, and a
+  // sequential HEAD per part would make the first range read wait too long.
+  while (!done) {
+    const batch = [];
+    for (let j = 0; j < SPLIT_PROBE_BATCH; j++)
+      batch.push(probePart(url, next++));
+    const results = await Promise.all(batch);
+    for (const part of results) {
+      if (!part) {
+        done = true;
+        break;
+      }
+      parts.push(part);
+    }
+  }
+  return parts;
+}
+
 async function findParts(url) {
+  const key = url.origin + url.pathname;
+  const cached = splitParts.get(key);
+  if (cached && Date.now() - cached.at < SPLIT_CACHE_MS) return cached.found;
+
+  const manifest = await readPartManifest(url);
+  if (manifest) {
+    splitParts.set(key, { at: Date.now(), found: manifest });
+    return manifest;
+  }
+
+  const parts = await readPartList(url);
+  if (!parts) {
+    splitParts.set(key, { at: Date.now(), found: null });
+    return null;
+  }
+
   const urls = [];
+  const sizes = [];
+  const offsets = [];
   let total = 0;
   let known = true;
-  let i = 1;
-  // No part-count cap: keep probing until a part is missing. The HTML check
-  // stops a SPA fallback from turning this into an endless loop.
-  while (true) {
-    const partUrl = `${url.origin}${url.pathname}.part${String(i).padStart(3, "0")}`;
-    const head = await fetch(partUrl, { method: "HEAD" });
-    if (!head.ok) break;
-    if ((head.headers.get("content-type") || "").includes("text/html")) break;
-    const len = Number(head.headers.get("content-length")) || 0;
-    if (len) total += len;
+  for (const part of parts) {
+    urls.push(part.url);
+    sizes.push(part.len);
+    offsets.push(total);
+    if (part.len) total += part.len;
     else known = false;
-    urls.push(partUrl);
-    i++;
   }
-  return urls.length ? { urls, total: known ? total : 0 } : null;
+  const found = { urls, sizes, offsets, total: known ? total : 0 };
+  splitParts.set(key, { at: Date.now(), found });
+  return found;
+}
+
+async function splitPartBuffer(partUrl) {
+  const hit = splitPartBuffers.get(partUrl);
+  if (hit) {
+    // Refresh LRU order.
+    splitPartBuffers.delete(partUrl);
+    splitPartBuffers.set(partUrl, hit);
+    return hit;
+  }
+  const res = await fetch(partUrl);
+  if (!res.ok || !res.body) throw new Error(`Part ${partUrl} failed: ${res.status}`);
+  const buf = new Uint8Array(await res.arrayBuffer());
+  splitPartBuffers.set(partUrl, buf);
+  while (splitPartBuffers.size > SPLIT_PART_MEMORY_LIMIT)
+    splitPartBuffers.delete(splitPartBuffers.keys().next().value);
+  return buf;
+}
+
+// Stream exactly bytes start..end out of the split parts. Static hosts ignore
+// Range headers on the parts themselves, so each part is fetched whole and
+// sliced here; only one part is held at a time by the stream.
+function streamPartsRange(found, start, end) {
+  let index = 0;
+  let buffer = null;
+  let partStart = 0;
+  let offset = start;
+  return new ReadableStream({
+    async pull(controller) {
+      while (offset <= end) {
+        if (!buffer) {
+          while (index < found.urls.length && found.offsets[index] + found.sizes[index] - 1 < offset)
+            index++;
+          if (index >= found.urls.length) return controller.close();
+          buffer = await splitPartBuffer(found.urls[index]);
+          partStart = found.offsets[index];
+        }
+        const from = Math.max(0, offset - partStart);
+        const to = Math.min(buffer.byteLength - 1, end - partStart);
+        if (to >= from) {
+          controller.enqueue(buffer.subarray(from, to + 1));
+          offset = partStart + to + 1;
+          return;
+        }
+        index++;
+        buffer = null;
+      }
+      controller.close();
+    },
+    cancel() {
+      buffer = null;
+    },
+  });
+}
+
+function buildRange(url, body, total, start, end) {
+  const h = new Headers();
+  h.set("Content-Type", typeFor(url.pathname));
+  h.set("Cache-Control", "public, max-age=3600");
+  h.set("Accept-Ranges", "bytes");
+  h.set("Content-Range", `bytes ${start}-${end}/${total}`);
+  h.set("Content-Length", String(end - start + 1));
+  return new Response(body, { status: 206, headers: h });
 }
 
 function streamParts(urls) {
@@ -210,6 +363,23 @@ async function handle(req, url) {
   if (isUnity) enc = ENCODING === "auto" ? await sniffUrl(found.urls[0]) : ENCODING;
 
   if (req.method === "HEAD") return withCOI(build(url, null, found.total, enc), url);
+
+  // Disc readers ask for byte ranges. Honour them so a 4 GB ISO can be read
+  // on demand instead of assembled in memory first.
+  if (found.total > 0) {
+    const range = parseRange(req.headers.get("Range"), found.total);
+    if (range === null) {
+      const h = new Headers();
+      h.set("Accept-Ranges", "bytes");
+      h.set("Content-Range", `bytes */${found.total}`);
+      return withCOI(new Response(null, { status: 416, headers: h }), url);
+    }
+    if (range !== "full") {
+      return withCOI(buildRange(url, streamPartsRange(found, range.start, range.end),
+        found.total, range.start, range.end), url);
+    }
+  }
+
   return withCOI(build(url, streamParts(found.urls), found.total, enc), url);
 }
 

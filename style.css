@@ -447,11 +447,13 @@ header::after {
     text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
 }
 
-body.theo-open {
+body.theo-open,
+body.grape-open {
     overflow: hidden;
 }
 
-#theo-overlay {
+#theo-overlay,
+#grape-overlay {
     position: fixed;
     inset: 0;
     z-index: 99999;
@@ -459,10 +461,99 @@ body.theo-open {
     overflow: hidden;
 }
 
-#theo-overlay img {
+#theo-overlay img,
+#grape-overlay img {
     display: block;
     width: 100%;
     height: 100%;
     object-position: center;
     user-select: none;
+}
+
+/* pibby easter egg */
+body.pibby-mode {
+    --accent: #000;
+    --muted: #666;
+    background: #000 url(media/pibby.gif) center / cover fixed;
+    overflow: hidden;
+    height: 100vh;
+    min-height: 100vh;
+    margin: 0;
+    padding: 20px;
+    box-sizing: border-box;
+}
+
+body.pibby-mode::before,
+body.pibby-mode header::after {
+    display: none !important;
+    background: none !important;
+}
+
+body.pibby-mode header {
+    display: none !important;
+}
+
+body.pibby-mode #main {
+    margin: 0 auto;
+    height: 100%;
+    background: rgba(0, 0, 0, 0.72);
+    border-color: #000;
+    box-shadow: none;
+}
+
+body.pibby-mode .game {
+    background: rgba(0, 0, 0, 0.6);
+    border-color: #1a1a1a;
+    box-shadow: none;
+    cursor: default;
+    pointer-events: none;
+    transition: none;
+}
+
+body.pibby-mode .game::before {
+    background: none;
+}
+
+body.pibby-mode .game:hover {
+    background: rgba(0, 0, 0, 0.6);
+    border-color: #1a1a1a;
+    box-shadow: none;
+    transform: none;
+}
+
+body.pibby-mode .game-img {
+    background-color: #000;
+    box-shadow: none;
+}
+
+body.pibby-mode .game span {
+    color: #9a9a9a;
+    text-shadow: none;
+}
+
+body.pibby-mode #search,
+body.pibby-mode #sort {
+    background: rgba(0, 0, 0, 0.55);
+    border-color: #222;
+    color: #bbb;
+}
+
+body.pibby-mode #search:focus,
+body.pibby-mode #sort:focus {
+    background: rgba(0, 0, 0, 0.75);
+    border-color: #000;
+    box-shadow: none;
+}
+
+body.pibby-mode #search::placeholder {
+    color: #666;
+}
+
+body.pibby-mode #count {
+    color: #777;
+}
+
+body.pibby-mode #sort option {
+    background: #000;
+    color: #bbb;
 }

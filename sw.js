@@ -337,7 +337,11 @@ async function handle(req, url) {
   try {
     direct = await fetch(req);
   } catch (e) {
-    return fetch(req);
+    try {
+      direct = await fetch(req);
+    } catch {
+      return new Response("Network error", { status: 504, statusText: "Gateway Timeout" });
+    }
   }
   const isUnity = url.pathname.endsWith(".unityweb");
 
